@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* Linux 的 /proc/self/exe 指向当前可执行文件，不受 argv[0] 是相对
@@ -109,6 +110,68 @@ static int pause_shell(void)
     return ferror(stdin) != 0;
 }
 
+/* fork 复制地址空间，也会复制尚未刷出的 stdio 缓冲区。先刷新，
+ * 子进程失败时再用 _exit，保证父进程的输出不会重复出现。 */
+static int launch(char *const argv[], const char *input)
+{
+    if (fflush(stdout) == EOF) {
+        perror("stdout");
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (pid == 0) {
+        if (input) {
+            int fd = open(input, O_RDONLY);
+            if (fd < 0 || dup2(fd, STDIN_FILENO) < 0) {
+                perror(input);
+                _exit(1);
+            }
+            if (fd != STDIN_FILENO)
+                close(fd);
+        }
+        execvp(argv[0], argv);
+        int code = errno == ENOENT ? 127 : 126;
+        perror(argv[0]);
+        _exit(code);
+    }
+
+    /* 等待指定的前台进程，若被信号打断就重试。 */
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            perror("waitpid");
+            return 1;
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+/* 手册与可执行文件一同提交。取出绝对路径的目录部分，
+ * 即使启动后执行过 cd，也不依赖当前目录或同名文件。 */
+static int show_help(void)
+{
+    const char *exe = getenv("shell");
+    size_t prefix = (size_t)(strrchr(exe, '/') - exe) + 1;
+    char *path = malloc(prefix + sizeof("readme"));
+    if (!path) {
+        perror("help");
+        return 1;
+    }
+    memcpy(path, exe, prefix);
+    memcpy(path + prefix, "readme", sizeof("readme"));
+    /* more 会先读非终端 stdin，再读文件参数。管道模式下让它
+     * 只读手册，不能把后续命令当成需要分页的文本。 */
+    bool terminal = isatty(STDIN_FILENO);
+    char *args[] = {"more", terminal ? path : NULL, NULL};
+    int status = launch(args, terminal ? NULL : path);
+    free(path);
+    return status;
+}
+
 int execute_command(const Command *cmd, bool *quit)
 {
     const char *name = cmd->argv[0];
@@ -142,6 +205,7 @@ int execute_command(const Command *cmd, bool *quit)
         *quit = true;
         return 0;
     }
-    fprintf(stderr, "%s: unknown command\n", name);
-    return 127;
+    if (!strcmp(name, "help"))
+        return show_help();
+    return launch(cmd->argv, NULL);
 }

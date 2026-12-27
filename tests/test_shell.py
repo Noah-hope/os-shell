@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import select
 import shutil
 import subprocess as sp
 import sys
@@ -136,6 +137,7 @@ def functional_tests(exe, d):
     with case(16, "等待回车"), tty() as term:
         term.send("pause\n")
         assert "$ " not in term.until("Press Enter to continue...")
+        assert not select.select([term.fd], [], [], 0.15)[0], "pause returned early"
         term.send("\n")
         term.until(f"myshell:{d}$ ")
         assert term.command("echo back") == "back\n"

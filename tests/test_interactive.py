@@ -38,8 +38,13 @@ class Terminal:
             raise
         return self
 
-    def __exit__(self, *_):
-        self.close()
+    def __exit__(self, exc_type, *_):
+        # 正常场景用 quit，使程序有机会释放资源并完成动态检查。
+        try:
+            if exc_type is None and self.pid is not None:
+                assert self.finish("quit\n") == 0
+        finally:
+            self.close()
 
     def close(self):
         # 仅清理本测试通过 pty.fork 创建的独立进程组。

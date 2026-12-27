@@ -1,0 +1,30 @@
+# 课程原件与本机配置
+*.docx
+*.pdf
+*.zip
+*.pem
+*.key
+.env
+.env.*
+.ssh/
+*.local.*
+.vscode/
+.idea/
+.local/
+# 可重建的验收文件
+/submission/
+/myshell
+/myshell-asan
+*.o
+*.a
+*.log
+*.out
+*.gcda
+*.gcno
+*.gcov
+core
+core.*
+__pycache__/
+*.pyc
+*.swp
+*~

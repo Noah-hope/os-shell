@@ -9,6 +9,9 @@
 typedef struct {
     char **argv;
     size_t argc;
+    const char *input;    /* NULL 表示继承标准输入 */
+    const char *output;
+    bool append;          /* 区分 >> 和 > */
 } Command;
 
 int init_shell(void);

@@ -28,6 +28,11 @@ int init_shell(void)
     return failed;
 }
 
+static bool is_redirect(const char *s)
+{
+    return !strcmp(s, "<") || !strcmp(s, ">") || !strcmp(s, ">>");
+}
+
 bool parse_command(char *line, Command *cmd)
 {
     /* 每两个单词之间至少一个空白，预留最后一个 NULL 给 execvp。
@@ -41,7 +46,30 @@ bool parse_command(char *line, Command *cmd)
     char *save = NULL;
     for (char *word = strtok_r(line, delim, &save); word;
          word = strtok_r(NULL, delim, &save)) {
-        cmd->argv[cmd->argc++] = word;
+        if (!is_redirect(word)) {
+            cmd->argv[cmd->argc++] = word;
+            continue;
+        }
+        /* 文件名属于重定向语法，不能传给被调用程序。
+         * 在打开任何文件前先验证整行，避免语法错误意外截断文件。 */
+        char *path = strtok_r(NULL, delim, &save);
+        if (!path || is_redirect(path) || !strcmp(path, "&")) {
+            fprintf(stderr, "myshell: missing filename after %s\n", word);
+            return false;
+        }
+        bool input = word[0] == '<';
+        const char **slot = input ? &cmd->input : &cmd->output;
+        if (*slot) {
+            fprintf(stderr, "myshell: duplicate redirection: %s\n", word);
+            return false;
+        }
+        *slot = path;
+        if (!input)
+            cmd->append = word[1] == '>';
+    }
+    if (!cmd->argc && (cmd->input || cmd->output)) {
+        fprintf(stderr, "myshell: missing command\n");
+        return false;
     }
     return true;
 }
@@ -110,9 +138,38 @@ static int pause_shell(void)
     return ferror(stdin) != 0;
 }
 
+/* dup2 成功后，目标描述符也指向同一打开文件，此时关闭临时
+ * 描述符不会关闭目标。新文件的实际权限还受当前 umask 限制。 */
+static int redirect_fd(const char *path, int target, int flags)
+{
+    int fd = open(path, flags, 0666);
+    if (fd < 0) {
+        perror(path);
+        return -1;
+    }
+    if (fd == target)
+        return 0;
+    int result = dup2(fd, target);
+    if (result < 0)
+        perror("dup2");
+    close(fd);
+    return result < 0 ? -1 : 0;
+}
+
+static int redirect_io(const Command *cmd)
+{
+    /* 先处理输入，源文件打不开时不应截断已有的输出文件。 */
+    if (cmd->input && redirect_fd(cmd->input, STDIN_FILENO, O_RDONLY) < 0)
+        return -1;
+    int flags = O_WRONLY | O_CREAT | (cmd->append ? O_APPEND : O_TRUNC);
+    if (cmd->output && redirect_fd(cmd->output, STDOUT_FILENO, flags) < 0)
+        return -1;
+    return 0;
+}
+
 /* fork 复制地址空间，也会复制尚未刷出的 stdio 缓冲区。先刷新，
  * 子进程失败时再用 _exit，保证父进程的输出不会重复出现。 */
-static int launch(char *const argv[], const char *input)
+static int launch(const Command *cmd)
 {
     if (fflush(stdout) == EOF) {
         perror("stdout");
@@ -124,18 +181,11 @@ static int launch(char *const argv[], const char *input)
         return 1;
     }
     if (pid == 0) {
-        if (input) {
-            int fd = open(input, O_RDONLY);
-            if (fd < 0 || dup2(fd, STDIN_FILENO) < 0) {
-                perror(input);
-                _exit(1);
-            }
-            if (fd != STDIN_FILENO)
-                close(fd);
-        }
-        execvp(argv[0], argv);
+        if (redirect_io(cmd) != 0)
+            _exit(1);
+        execvp(cmd->argv[0], cmd->argv);
         int code = errno == ENOENT ? 127 : 126;
-        perror(argv[0]);
+        perror(cmd->argv[0]);
         _exit(code);
     }
 
@@ -167,45 +217,104 @@ static int show_help(void)
      * 只读手册，不能把后续命令当成需要分页的文本。 */
     bool terminal = isatty(STDIN_FILENO);
     char *args[] = {"more", terminal ? path : NULL, NULL};
-    int status = launch(args, terminal ? NULL : path);
+    Command pager = {.argv = args, .input = terminal ? NULL : path};
+    int status = launch(&pager);
     free(path);
     return status;
 }
 
-int execute_command(const Command *cmd, bool *quit)
+/* 把命令识别与执行分开。外部程序只改子进程的描述符，
+ * 内置命令必须保留在父进程中，才能改变工作目录和退出状态。 */
+typedef enum { CD, DIR_LIST, ECHO, ENVIRON, CLR, PAUSE, QUIT, HELP, EXTERNAL } Builtin;
+
+static Builtin identify(const char *name)
 {
-    const char *name = cmd->argv[0];
-    if (!strcmp(name, "cd"))
+    static const char *const names[] = {
+        [CD] = "cd", [DIR_LIST] = "dir", [ECHO] = "echo", [ENVIRON] = "environ",
+        [CLR] = "clr", [PAUSE] = "pause", [QUIT] = "quit", [HELP] = "help"
+    };
+    for (int i = 0; i < EXTERNAL; ++i)
+        if (!strcmp(name, names[i]))
+            return (Builtin)i;
+    return EXTERNAL;
+}
+
+static int run_builtin(Builtin which, const Command *cmd, bool *quit)
+{
+    switch (which) {
+    case CD:
         return change_directory(cmd);
-    if (!strcmp(name, "dir")) {
+    case DIR_LIST:
         if (cmd->argc > 2) {
             fprintf(stderr, "usage: dir [directory]\n");
             return 2;
         }
         return list_directory(cmd->argc == 2 ? cmd->argv[1] : ".");
-    }
-    if (!strcmp(name, "echo")) {
+    case ECHO:
         for (size_t i = 1; i < cmd->argc; ++i) {
             if (i > 1)
                 putchar(' ');
             fputs(cmd->argv[i], stdout);
         }
         return putchar('\n') == EOF;
-    }
-    if (!strcmp(name, "environ")) {
+    case ENVIRON:
         for (char **p = environ; *p; ++p)
             puts(*p);
         return 0;
-    }
-    if (!strcmp(name, "clr"))
+    case CLR:
         return fputs("\033[2J\033[H", stdout) == EOF;
-    if (!strcmp(name, "pause"))
+    case PAUSE:
         return pause_shell();
-    if (!strcmp(name, "quit")) {
+    case QUIT:
         *quit = true;
         return 0;
-    }
-    if (!strcmp(name, "help"))
+    case HELP:
         return show_help();
-    return launch(cmd->argv, NULL);
+    default:
+        return 1;
+    }
+}
+
+/* 即使输入重定向成功、输出重定向失败，也从同一出口恢复。
+ * 备份设置 close-on-exec，防止传给 help 启动的 more。 */
+static int restore_fd(int backup, int target)
+{
+    if (backup < 0)
+        return 0;
+    int rc = dup2(backup, target);
+    if (rc < 0)
+        perror("restore");
+    close(backup);
+    return rc < 0;
+}
+
+int execute_command(const Command *cmd, bool *quit)
+{
+    Builtin which = identify(cmd->argv[0]);
+    if (which == EXTERNAL)
+        return launch(cmd);
+
+    int input = -1, output = -1, status = 1;
+    if (cmd->input)
+        input = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (cmd->output)
+        output = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    if ((cmd->input && input < 0) || (cmd->output && output < 0)) {
+        perror("backup");
+    } else if (redirect_io(cmd) == 0) {
+        status = run_builtin(which, cmd, quit);
+        /* 在恢复终端之前写完文件，包括重定向文件的延迟写错误。 */
+        if (fflush(stdout) == EOF || ferror(stdout)) {
+            perror("stdout");
+            clearerr(stdout);
+            status = 1;
+        }
+    }
+    if (restore_fd(output, STDOUT_FILENO))
+        status = 1;
+    if (restore_fd(input, STDIN_FILENO))
+        status = 1;
+    if (cmd->input)
+        clearerr(stdin);
+    return status;
 }

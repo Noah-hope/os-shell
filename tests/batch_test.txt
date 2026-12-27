@@ -1,0 +1,6 @@
+echo begin
+echo pear > fruit
+echo apple >> fruit
+sort < fruit > result
+cat result
+echo end

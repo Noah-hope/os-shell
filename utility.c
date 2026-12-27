@@ -4,11 +4,62 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* 只有这里调用 waitpid。处理器同时回收前后台子进程，主循环
+ * 通过两个原子变量取得当前前台任务的状态，避免两个等待者竞争。 */
+static volatile sig_atomic_t foreground_pid;
+static volatile sig_atomic_t foreground_status;
+
+static void reap_children(int signo)
+{
+    (void)signo;
+    int saved_errno = errno;
+    /* 多个子进程可能只触发一次通知，因此每次都要取完已退出者。
+     * WNOHANG 保证处理器不会在仍然运行的子进程上阻塞。 */
+    for (;;) {
+        int status;
+        pid_t pid = waitpid(-1, &status, WNOHANG);
+        if (pid < 0 && errno == EINTR)
+            continue;
+        if (pid <= 0)
+            break;
+        if (pid == foreground_pid) {
+            foreground_status = status;
+            foreground_pid = 0;
+        }
+    }
+    errno = saved_errno;
+}
+
+static int configure_signals(void)
+{
+    struct sigaction action = {0};
+    action.sa_handler = reap_children;
+    action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigemptyset(&action.sa_mask);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGCHLD);
+    if (sigaction(SIGCHLD, &action, NULL) < 0 ||
+        sigprocmask(SIG_UNBLOCK, &set, NULL) < 0)
+        return -1;
+
+    /* 交互时 Ctrl+C 可以结束前台程序，但应保留解释器。 */
+    if (isatty(STDIN_FILENO)) {
+        action.sa_handler = SIG_IGN;
+        action.sa_flags = 0;
+        if (sigaction(SIGINT, &action, NULL) < 0 ||
+            sigaction(SIGQUIT, &action, NULL) < 0)
+            return -1;
+    }
+    return 0;
+}
 
 /* Linux 的 /proc/self/exe 指向当前可执行文件，不受 argv[0] 是相对
  * 路径、符号链接还是经 PATH 查找的短名称影响。setenv 会复制值。 */
@@ -25,6 +76,10 @@ int init_shell(void)
         perror("shell environment");
     free(cwd);
     free(exe);
+    if (!failed && configure_signals() < 0) {
+        perror("signal setup");
+        return 1;
+    }
     return failed;
 }
 
@@ -46,6 +101,14 @@ bool parse_command(char *line, Command *cmd)
     char *save = NULL;
     for (char *word = strtok_r(line, delim, &save); word;
          word = strtok_r(NULL, delim, &save)) {
+        if (!strcmp(word, "&")) {
+            if (!cmd->argc || strtok_r(NULL, delim, &save)) {
+                fprintf(stderr, "myshell: & must follow a command and come last\n");
+                return false;
+            }
+            cmd->background = true;
+            break;
+        }
         if (!is_redirect(word)) {
             cmd->argv[cmd->argc++] = word;
             continue;
@@ -167,37 +230,95 @@ static int redirect_io(const Command *cmd)
     return 0;
 }
 
-/* fork 复制地址空间，也会复制尚未刷出的 stdio 缓冲区。先刷新，
- * 子进程失败时再用 _exit，保证父进程的输出不会重复出现。 */
-static int launch(const Command *cmd)
+typedef enum { CD, DIR_LIST, ECHO, ENVIRON, CLR, PAUSE, QUIT, HELP, EXTERNAL } Builtin;
+
+static Builtin identify(const char *name)
 {
+    static const char *const names[] = {
+        [CD] = "cd", [DIR_LIST] = "dir", [ECHO] = "echo", [ENVIRON] = "environ",
+        [CLR] = "clr", [PAUSE] = "pause", [QUIT] = "quit", [HELP] = "help"
+    };
+    for (int i = 0; i < EXTERNAL; ++i)
+        if (!strcmp(name, names[i]))
+            return (Builtin)i;
+    return EXTERNAL;
+}
+
+static int run_builtin(Builtin which, const Command *cmd, bool *quit);
+
+static _Noreturn void run_child(const Command *cmd, Builtin which, const sigset_t *old)
+{
+    struct sigaction action = {0};
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = cmd->background ? SIG_IGN : SIG_DFL;
+    if (sigaction(SIGINT, &action, NULL) < 0 ||
+        sigaction(SIGQUIT, &action, NULL) < 0 ||
+        sigprocmask(SIG_SETMASK, old, NULL) < 0) {
+        perror("child signals");
+        _exit(1);
+    }
+
+    /* 后台程序不能抢读下一条命令。显式的 < 文件优先。 */
+    if (cmd->background && !cmd->input &&
+        redirect_fd("/dev/null", STDIN_FILENO, O_RDONLY) < 0)
+        _exit(1);
+    if (redirect_io(cmd) != 0)
+        _exit(1);
+
+    if (which != EXTERNAL) {
+        /* 带 & 的内置命令在独立副本中执行，cd、quit 不影响父进程。 */
+        bool quit = false;
+        int status = run_builtin(which, cmd, &quit);
+        if (fflush(stdout) == EOF || ferror(stdout))
+            status = 1;
+        _exit(status);
+    }
+
+    execvp(cmd->argv[0], cmd->argv);
+    int code = errno == ENOENT ? 127 : 126;
+    perror(cmd->argv[0]);
+    _exit(code);
+}
+
+static int launch(const Command *cmd, Builtin which)
+{
+    /* fork 会复制 stdio 缓冲。先刷新，子进程失败时用 _exit。 */
     if (fflush(stdout) == EOF) {
         perror("stdout");
         return 1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
+
+    /* 先阻塞通知，再 fork 和登记 PID。即使子进程立刻退出，
+     * 处理器也不会在登记之前回收它并丢失退出状态。 */
+    sigset_t blocked, old;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &blocked, &old) < 0) {
+        perror("sigprocmask");
         return 1;
     }
-    if (pid == 0) {
-        if (redirect_io(cmd) != 0)
-            _exit(1);
-        execvp(cmd->argv[0], cmd->argv);
-        int code = errno == ENOENT ? 127 : 126;
-        perror(cmd->argv[0]);
-        _exit(code);
-    }
 
-    /* 等待指定的前台进程，若被信号打断就重试。 */
-    int status;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            perror("waitpid");
-            return 1;
-        }
+    pid_t pid = fork();
+    int result = 0;
+    if (pid < 0) {
+        perror("fork");
+        result = 1;
+    } else if (pid == 0) {
+        run_child(cmd, which, &old);
+    } else if (!cmd->background) {
+        foreground_pid = pid;
+        /* 原子地解除阻塞并休眠，避免“检查后、休眠前”错过信号。
+         * 后台进程也能唤醒这里，但只有前台 PID 被清零后才返回。 */
+        while (foreground_pid)
+            sigsuspend(&old);
+        int status = foreground_status;
+        result = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    if (sigprocmask(SIG_SETMASK, &old, NULL) < 0) {
+        perror("sigprocmask");
+        return 1;
+    }
+    return result;
 }
 
 /* 手册与可执行文件一同提交。取出绝对路径的目录部分，
@@ -218,25 +339,9 @@ static int show_help(void)
     bool terminal = isatty(STDIN_FILENO);
     char *args[] = {"more", terminal ? path : NULL, NULL};
     Command pager = {.argv = args, .input = terminal ? NULL : path};
-    int status = launch(&pager);
+    int status = launch(&pager, EXTERNAL);
     free(path);
     return status;
-}
-
-/* 把命令识别与执行分开。外部程序只改子进程的描述符，
- * 内置命令必须保留在父进程中，才能改变工作目录和退出状态。 */
-typedef enum { CD, DIR_LIST, ECHO, ENVIRON, CLR, PAUSE, QUIT, HELP, EXTERNAL } Builtin;
-
-static Builtin identify(const char *name)
-{
-    static const char *const names[] = {
-        [CD] = "cd", [DIR_LIST] = "dir", [ECHO] = "echo", [ENVIRON] = "environ",
-        [CLR] = "clr", [PAUSE] = "pause", [QUIT] = "quit", [HELP] = "help"
-    };
-    for (int i = 0; i < EXTERNAL; ++i)
-        if (!strcmp(name, names[i]))
-            return (Builtin)i;
-    return EXTERNAL;
 }
 
 static int run_builtin(Builtin which, const Command *cmd, bool *quit)
@@ -291,8 +396,8 @@ static int restore_fd(int backup, int target)
 int execute_command(const Command *cmd, bool *quit)
 {
     Builtin which = identify(cmd->argv[0]);
-    if (which == EXTERNAL)
-        return launch(cmd);
+    if (which == EXTERNAL || cmd->background)
+        return launch(cmd, which);
 
     int input = -1, output = -1, status = 1;
     if (cmd->input)
